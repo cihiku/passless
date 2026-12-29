@@ -413,6 +413,14 @@ pub enum GitCopies {
     Pushed,
 }
 
+/// Something that the user has for a site in the store, such as a login with a password.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub id: String,
+    pub name: String,
+    pub user: String,
+}
+
 /// Trait defining the storage interface for credentials
 ///
 /// Any storage backend must implement this trait.
@@ -432,6 +440,19 @@ pub trait CredentialStorage: Send + Sync {
 
     /// Store a new credential
     fn write(&mut self, cred: soft_fido2::CredentialRef) -> Result<()>;
+
+    /// What the store already has for the site `rp_id` and a new credential can be added to.
+    fn entries(&mut self, _rp_id: &str) -> Result<Vec<Entry>> {
+        Ok(Vec::new())
+    }
+
+    /// Store a new credential in the [`Entry`] with this ID, or by itself.
+    fn write_to(&mut self, cred: soft_fido2::CredentialRef, entry: Option<&str>) -> Result<()> {
+        match entry {
+            Some(_) => Err(soft_fido2::Error::DoesNotExist),
+            None => self.write(cred),
+        }
+    }
 
     /// Store the next signature counter of `credential`, which was read from this store, and return
     /// it: the counter to sign with. It is not below `at_least`, see [`lowest_counter`].
@@ -568,6 +589,11 @@ pub trait CredentialStorage: Send + Sync {
         false
     }
 
+    /// Whether credentials can be read now without asking the user for anything, such as a passphrase.
+    fn opens_unasked(&self) -> bool {
+        false
+    }
+
     /// Begin a logical authenticator operation.
     ///
     /// Backends may use this boundary to batch persistence/synchronization work.
@@ -661,6 +687,14 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
         (**self).write(cred)
     }
 
+    fn entries(&mut self, rp_id: &str) -> Result<Vec<Entry>> {
+        (**self).entries(rp_id)
+    }
+
+    fn write_to(&mut self, cred: soft_fido2::CredentialRef, entry: Option<&str>) -> Result<()> {
+        (**self).write_to(cred, entry)
+    }
+
     fn next_counter(&mut self, credential: &soft_fido2::Credential, at_least: u32) -> Result<u32> {
         (**self).next_counter(credential, at_least)
     }
@@ -711,6 +745,10 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 
     fn disable_user_verification(&self) -> bool {
         (**self).disable_user_verification()
+    }
+
+    fn opens_unasked(&self) -> bool {
+        (**self).opens_unasked()
     }
 
     fn begin_operation(&mut self) -> Result<()> {
@@ -786,6 +824,9 @@ pub(crate) mod tests {
         pub(crate) keep: Option<&'static str>,
         /// Cannot be listed from the next read on, as after a refresh of the index.
         pub(crate) closing: Vec<String>,
+        pub(crate) entries: Vec<Entry>,
+        /// Where the new ones went.
+        pub(crate) saved_in: Arc<std::sync::Mutex<Vec<Option<String>>>>,
         left: VecDeque<soft_fido2::Credential>,
     }
 
@@ -798,6 +839,8 @@ pub(crate) mod tests {
                 reads: Arc::default(),
                 unlisted: Vec::new(),
                 closing: Vec::new(),
+                entries: Vec::new(),
+                saved_in: Arc::default(),
                 copies: OtherCopies::default(),
                 keep: None,
                 left: VecDeque::new(),
@@ -827,6 +870,10 @@ pub(crate) mod tests {
     }
 
     impl CredentialStorage for Damaged {
+        fn opens_unasked(&self) -> bool {
+            true
+        }
+
         fn read_first(&mut self, filter: CredentialFilter) -> Result<soft_fido2::Credential> {
             let mut left = self.stored.clone();
             left.retain(|credential| match &filter {
@@ -851,6 +898,14 @@ pub(crate) mod tests {
             self.stored.retain(|stored| stored.id != cred.id);
             self.stored.push(cred.to_owned());
             Ok(())
+        }
+        fn entries(&mut self, _rp_id: &str) -> Result<Vec<Entry>> {
+            Ok(self.entries.clone())
+        }
+        fn write_to(&mut self, cred: soft_fido2::CredentialRef, entry: Option<&str>) -> Result<()> {
+            let entry = entry.map(str::to_string);
+            self.saved_in.lock().unwrap().push(entry);
+            self.write(cred)
         }
         fn delete(&mut self, id: &[u8]) -> Result<()> {
             self.stored.retain(|stored| stored.id != id);

@@ -5,6 +5,8 @@
 
 mod server;
 
+use crate::prompt_command::{self, Answer};
+use crate::prompt_text::{display_rp_id, sanitize_line};
 use server::{Server, Shown};
 
 use std::time::{Duration, Instant};
@@ -13,6 +15,7 @@ use log::{debug, info, warn};
 use notify_rust::{Notification, Timeout, Urgency};
 use rand::RngCore;
 use rand::rngs::OsRng;
+use serde_json::json;
 
 const INTERACTION_MODE_ENV: &str = "PASSLESS_INTERACTION_MODE";
 
@@ -257,6 +260,18 @@ fn show_confirmation_notification(
             relying_party.unwrap_or("<unknown>")
         );
         return Ok(NotificationResult::Accepted);
+    }
+
+    let question = json!({
+        "operation": operation,
+        "site": relying_party.map(|site| if site == "*" { site.into() } else { display_rp_id(site) }),
+        "user": user.map(|user| sanitize_line(user, 64)),
+    });
+    if let Some(answer) = prompt_command::ask(question, 0, timeout_seconds, is_wanted) {
+        return Ok(match answer {
+            Answer::Yes(_) => NotificationResult::Accepted,
+            Answer::No => NotificationResult::Dismissed,
+        });
     }
 
     let mut message = format!("Operation: {}", operation);

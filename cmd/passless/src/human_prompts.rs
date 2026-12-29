@@ -9,9 +9,12 @@ use crate::notification::{
     show_error_notification, show_refusal_notification, show_user_presence_notification,
     show_verification_notification,
 };
+use crate::prompt_command::{self, Account, Answer};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use serde_json::json;
 
 /// Questions asked of the user on the human CTAP path.
 pub trait HumanPrompts: Send {
@@ -43,6 +46,32 @@ pub trait HumanPrompts: Send {
         body: &str,
         timeout_seconds: u32,
     ) -> Result<NotificationResult, String>;
+
+    /// Whether [`Self::choose_account`] and [`Self::choose_place`] can ask.
+    fn can_choose_account(&self) -> bool {
+        false
+    }
+
+    /// Which of `accounts` to sign in with, or, if there is none, tell so. `None`: only the client can ask.
+    fn choose_account(
+        &mut self,
+        _site: &str,
+        _accounts: &[Account],
+        _timeout_seconds: u32,
+    ) -> Option<Answer> {
+        None
+    }
+
+    /// Which of `places` to save a new passkey of `user` in. `None`: nobody can ask.
+    fn choose_place(
+        &mut self,
+        _site: &str,
+        _user: Option<&str>,
+        _places: &[Account],
+        _timeout_seconds: u32,
+    ) -> Option<Answer> {
+        None
+    }
 
     /// Whether prompts are approved without user interaction
     /// (`PASSLESS_INTERACTION_MODE=automatic`). `Err` when the setting cannot be read.
@@ -117,6 +146,43 @@ impl HumanPrompts for DesktopPrompts {
             }
         }
         show_credential_protection_notification(summary, body, timeout_seconds, &|| {
+            self.is_wanted()
+        })
+    }
+
+    fn can_choose_account(&self) -> bool {
+        prompt_command::is_set() && self.interaction_is_automatic() == Ok(false)
+    }
+
+    fn choose_account(
+        &mut self,
+        site: &str,
+        accounts: &[Account],
+        timeout_seconds: u32,
+    ) -> Option<Answer> {
+        if !self.can_choose_account() {
+            return None;
+        }
+        let question = json!({ "operation": "Sign in", "site": site, "accounts": accounts });
+        prompt_command::ask(question, accounts.len(), timeout_seconds, &|| {
+            self.is_wanted()
+        })
+    }
+
+    fn choose_place(
+        &mut self,
+        site: &str,
+        user: Option<&str>,
+        places: &[Account],
+        timeout_seconds: u32,
+    ) -> Option<Answer> {
+        if !self.can_choose_account() {
+            return None;
+        }
+        let question = json!({
+            "operation": "Register a passkey", "site": site, "user": user, "places": places,
+        });
+        prompt_command::ask(question, places.len(), timeout_seconds, &|| {
             self.is_wanted()
         })
     }

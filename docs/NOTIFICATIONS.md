@@ -168,6 +168,27 @@ All include the fix, for example `chmod 700 '<folder>'` or, for pass, `chmod -R 
 startup check is also logged as a warning for every backend, agent backends included; agent-only daemons
 show no notification.
 
+## A program of your own
+
+If `PASSLESS_PROMPT_COMMAND` names a program, it asks in the place of the notifications for presence and
+verification, for example in a window. It can also offer a choice:
+
+- which passkey to sign in with. Without the program, the browser asks for that, or the newest one is used;
+- where to save a new passkey, if the storage has more than one place for it.
+
+It gets the question as JSON in `PASSLESS_PROMPT`:
+
+| Key | Value |
+| --- | --- |
+| `operation` | What it is about, such as `Sign in` |
+| `site`, `user` | The user can be null. The site is `*` for all sites |
+| `timeout` | Seconds, after which it is stopped. 0: none |
+| `accounts` | Only to choose a passkey: a list of `{name, user, created}`. An empty one tells that there is none |
+| `places` | Only to choose a place: the same. The first one is a new entry |
+
+Its exit code is the answer: 10 for no; 20 for yes, plus the index of the choice. After any other one, the
+notification asks. After two noes in a row, everything is refused for 10 seconds without a question.
+
 ## Supported notification servers
 
 Agent `request` rules (escalation prompts) need a server that can show two distinct actions, **Allow

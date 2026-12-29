@@ -9,6 +9,7 @@ mod instance_lock;
 mod logging;
 mod notification;
 mod pin_storage;
+mod prompt_command;
 mod prompt_text;
 mod storage;
 #[cfg(all(test, feature = "tpm"))]

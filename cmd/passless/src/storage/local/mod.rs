@@ -199,6 +199,10 @@ impl SyncReader for LocalReader {
 }
 
 impl CredentialStorage for LocalStorageAdapter {
+    fn opens_unasked(&self) -> bool {
+        true
+    }
+
     fn read_first(&mut self, filter: CredentialFilter) -> Result<soft_fido2::Credential> {
         debug!("Reading first credential matching filter");
 

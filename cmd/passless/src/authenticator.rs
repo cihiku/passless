@@ -12,7 +12,9 @@ use crate::credential_protection::{
 use crate::human_prompts::{PromptHandle, desktop_prompts, lock_prompts};
 use crate::notification::NotificationResult;
 use crate::pin_storage::{PinStamp, PinStorage, lock_pin_storage};
-use crate::prompt_text::display_rp_id;
+use crate::prompt_command::{Account, Answer, MOST_ACCOUNTS};
+use crate::prompt_text::{display_rp_id, sanitize_line};
+use crate::storage::Entry;
 use crate::storage::{
     CANNOT_OPEN, CredentialFilter, CredentialStorage, GitCopies, MADE_FOR_ANOTHER_SETUP,
     counter_to_increment, credential_ref, for_each_readable, is_unlisted, lock_shared_storage,
@@ -135,6 +137,27 @@ struct UnreadCredentials {
     refused: bool,
     /// The user agreed to a prompt or verified before, so they chose this authenticator for the request.
     chosen: bool,
+    /// The user chose the account, see [`user_selected`].
+    selected: bool,
+    /// The credentials that a sign-in names. Empty: it takes any.
+    allowed: Vec<Vec<u8>>,
+    /// Of these, the only one to use, once `narrowed`. `None`: any.
+    only: Option<Vec<u8>>,
+    narrowed: bool,
+    /// The user agreed to a registration, for which clients also get the permission to sign in.
+    for_registration: bool,
+}
+
+/// `answer` to a sign-in, with `userSelected`: without it, the client asks again for the account.
+fn user_selected(answer: &[u8]) -> Option<Vec<u8>> {
+    const USER_SELECTED: i64 = 6;
+    let (&status, params) = answer.split_first()?;
+    let mut params: std::collections::BTreeMap<i64, ciborium::Value> =
+        ciborium::from_reader(params).ok()?;
+    params.insert(USER_SELECTED, true.into());
+    let mut answer = vec![status];
+    ciborium::into_writer(&params, &mut answer).ok()?;
+    Some(answer)
 }
 
 /// A credential that cannot be opened, with what the store knows of it.
@@ -192,8 +215,14 @@ impl UnreadCredentials {
         };
         let token = token.and_then(|token| token.into_bytes().ok());
         let has_site = matches!(*command, CTAP_MAKE_CREDENTIAL | CTAP_GET_ASSERTION);
+        let allowed = match *command {
+            CTAP_GET_ASSERTION => param(3).and_then(|list| list.into_array().ok()),
+            _ => None,
+        };
+        let id_of = |named: ciborium::Value| find(&named, "id".into())?.into_bytes().ok();
         Self {
             kind,
+            allowed: allowed.into_iter().flatten().filter_map(id_of).collect(),
             // No site: soft-fido2 refuses the request before it reads anything.
             site: has_site.then(|| {
                 site.and_then(|site| site.into_text().ok())
@@ -886,6 +915,47 @@ struct Asking {
     cancelled: Arc<AtomicBool>,
     /// Whether the first question of this request was withdrawn. `None`: nothing was asked.
     withdrawn: Arc<Mutex<Option<bool>>>,
+    /// The passkey that the user chose to sign in with. `None`: there was none.
+    picked: Chosen<Option<Vec<u8>>>,
+    /// The [`Entry`] that the user chose for a new passkey. `None`: none, but a new one.
+    place: Chosen<Option<String>>,
+    /// Whether the token that the client has now was asked for with one of [`REGISTER_PERMISSIONS`].
+    for_registration: Arc<AtomicBool>,
+}
+
+/// How soft-fido2 names the permission to sign in, and no other one, when it verifies the user.
+const SIGN_IN_PERMISSION: &str = "Sign in";
+/// The same for those to register a passkey.
+const REGISTER_PERMISSIONS: [&str; 2] = ["Register a passkey", "Register a passkey, sign in"];
+
+/// What the user chose for a site when the client had them verified, for the request that comes after that.
+#[derive(Clone)]
+struct Chosen<T>(Arc<Mutex<Option<(String, T, Instant)>>>);
+
+impl<T> Default for Chosen<T> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<T: Clone> Chosen<T> {
+    const COUNTS: Duration = Duration::from_secs(30);
+
+    fn set(&self, site: &str, choice: T) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((site.to_string(), choice, Instant::now()));
+    }
+
+    /// The choice for `site`. It counts for one request.
+    fn get(&self, site: &str, is_last: bool) -> Option<T> {
+        let mut chosen = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let found = chosen.clone();
+        if is_last {
+            *chosen = None;
+        }
+        let (for_site, choice, at) = found?;
+        (for_site == site && at.elapsed() < Self::COUNTS).then_some(choice)
+    }
 }
 
 impl Asking {
@@ -895,6 +965,9 @@ impl Asking {
             command: Arc::default(),
             cancelled,
             withdrawn: Arc::default(),
+            picked: Chosen::default(),
+            place: Chosen::default(),
+            for_registration: Arc::default(),
         }
     }
 
@@ -998,6 +1071,219 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
             lock_prompts(&self.asking.prompts).storage_problem(&title, AT_SERVER);
         }
         Ok(())
+    }
+
+    /// Ask which of `credentials`, which are sorted for it, to sign in with. If there is none, the user is
+    /// told. `None`: only the client can ask.
+    fn ask_account(&self, rp_id: &str, credentials: &mut [Credential]) -> Option<Answer> {
+        credentials.sort_by(|a, b| (&a.user.name, a.created).cmp(&(&b.user.name, b.created)));
+        let account = |credential: &Credential| {
+            let user = &credential.user;
+            let name = user.name.as_deref().or(user.display_name.as_deref());
+            Account {
+                name: sanitize_line(name.unwrap_or("Unnamed account"), 64),
+                created: credential.created,
+                ..Account::default()
+            }
+        };
+        let accounts: Vec<_> = credentials.iter().map(account).collect();
+        let answer = lock_prompts(&self.asking.prompts).choose_account(
+            &display_rp_id(rp_id),
+            &accounts,
+            self.security_config.notification_timeout,
+        )?;
+        self.asking.note(&Ok(match answer {
+            Answer::Yes(_) => NotificationResult::Accepted,
+            Answer::No => NotificationResult::Dismissed,
+        }));
+        Some(answer)
+    }
+
+    /// Verify the user for a sign-in to `rp_id` by the choice of the passkey. `None`: the store cannot be read
+    /// without a question of its own, which needs a yes before, or it has a problem, which the sign-in tells.
+    fn verify_by_choice(&self, rp_id: &str) -> Option<NotificationResult> {
+        rp_id.parse::<crate::storage::ValidatedRpId>().ok()?;
+        if !lock_prompts(&self.asking.prompts).can_choose_account() {
+            return None;
+        }
+        let mut credentials = Vec::new();
+        {
+            let mut storage = lock_shared_storage(&self.storage);
+            if !storage.opens_unasked() {
+                return None;
+            }
+            let filter = CredentialFilter::ByRp(rp_id.to_string());
+            let unreadable = for_each_readable(&mut *storage, filter, |credential| {
+                credentials.push(credential);
+                ControlFlow::Continue(())
+            });
+            if unreadable != Ok(0) {
+                return None;
+            }
+        }
+        let allowed = lock_unread(&self.unread).allowed.clone();
+        credentials.retain(|found| allowed.is_empty() || allowed.contains(&found.id));
+        let Answer::Yes(chosen) = self.ask_account(rp_id, &mut credentials)? else {
+            return Some(NotificationResult::Dismissed);
+        };
+        let id = credentials.get(chosen).map(|chosen| chosen.id.clone());
+        self.asking.picked.set(rp_id, id);
+        Some(NotificationResult::Accepted)
+    }
+
+    /// Ask where to save a new passkey: by itself (`Some(None)`), or in one of the entries that the store has
+    /// for the site. `None`: there is nothing to choose, or nobody can ask.
+    fn ask_place(&self, rp_id: &str, user: Option<&str>) -> Option<Result<Option<String>>> {
+        if !lock_prompts(&self.asking.prompts).can_choose_account() {
+            return None;
+        }
+        let mut entries = {
+            let mut storage = lock_shared_storage(&self.storage);
+            if !storage.opens_unasked() {
+                return None;
+            }
+            storage.entries(rp_id).ok()?
+        };
+        entries.truncate(MOST_ACCOUNTS - 1);
+        if entries.is_empty() {
+            return None;
+        }
+        let place = |entry: &Entry| Account {
+            name: sanitize_line(&entry.name, 64),
+            user: sanitize_line(&entry.user, 64),
+            ..Account::default()
+        };
+        let mut places = vec![Account {
+            name: "New entry".to_string(),
+            ..Account::default()
+        }];
+        places.extend(entries.iter().map(place));
+        let user = user.map(|user| sanitize_line(user, 64));
+        let answer = lock_prompts(&self.asking.prompts).choose_place(
+            &display_rp_id(rp_id),
+            user.as_deref(),
+            &places,
+            self.security_config.notification_timeout,
+        )?;
+        Some(match answer {
+            Answer::No => Err(soft_fido2::Error::Other),
+            Answer::Yes(0) => Ok(None),
+            Answer::Yes(chosen) => Ok(Some(entries.swap_remove(chosen - 1).id)),
+        })
+    }
+
+    /// Verify the user for a registration by the choice of the place, as [`Self::verify_by_choice`].
+    fn verify_by_place(&self, rp_id: &str, user: Option<&str>) -> Option<NotificationResult> {
+        rp_id.parse::<crate::storage::ValidatedRpId>().ok()?;
+        let answer = match self.ask_place(rp_id, user)? {
+            Ok(place) => {
+                self.asking.place.set(rp_id, place);
+                NotificationResult::Accepted
+            }
+            Err(_) => NotificationResult::Dismissed,
+        };
+        self.asking.note(&Ok(answer));
+        Some(answer)
+    }
+
+    /// For a sign-in that names no credentials, leave only the one that the user chose or chooses now, unless
+    /// only the client can ask for it. Without a yes before, nothing may tell which passkeys there are.
+    fn keep_chosen(&self, rp_id: &str, credentials: &mut Vec<Credential>) -> Result<()> {
+        let (is_first, unread) = {
+            let mut unread = lock_unread(&self.unread);
+            let is_first = !std::mem::replace(&mut unread.narrowed, true);
+            (is_first, unread.clone())
+        };
+        if unread.kind != RequestKind::SignIn {
+            return Ok(());
+        }
+        let mut only = unread.only.clone();
+        if is_first {
+            let picked = self.asking.picked.get(rp_id, true);
+            // Told that there is none, or asked about something else.
+            let must_ask = picked == Some(None) || unread.for_registration;
+            only = picked.clone().flatten();
+            let needs_user = match credentials.len() {
+                0 => picked.is_none() && unread.problem.is_none(),
+                count => only.is_none() && (count > 1 || must_ask),
+            };
+            if unread.chosen && needs_user {
+                only = self.choose(rp_id, credentials, must_ask)?;
+            }
+            let mut unread = lock_unread(&self.unread);
+            unread.selected = only.is_some();
+            unread.only = only.clone();
+        }
+        if let Some(only) = only {
+            credentials.retain(|credential| credential.id == only);
+        }
+        Ok(())
+    }
+
+    /// Whether a sign-in that names credentials may use `id`: only what the user chose, even if the site does
+    /// not name it. Then the user is asked again, for one that it does name.
+    fn may_use(&self, id: &[u8]) -> Result<bool> {
+        let (is_first, unread) = {
+            let mut unread = lock_unread(&self.unread);
+            let is_first = !std::mem::replace(&mut unread.narrowed, true);
+            (is_first, unread.clone())
+        };
+        let is_sign_in = unread.kind == RequestKind::SignIn;
+        if is_sign_in && unread.refused {
+            return Err(soft_fido2::Error::Other);
+        }
+        if !is_first || !is_sign_in && unread.kind != RequestKind::Probe {
+            return Ok(unread.only.as_ref().is_none_or(|only| only == id));
+        }
+        let site = unread.site.unwrap_or_default();
+        let picked = self.asking.picked.get(&site, is_sign_in);
+        let must_ask = picked.is_some() || unread.for_registration;
+        let picked = picked.flatten();
+        let is_named = |id: &Vec<u8>| unread.allowed.contains(id);
+        let mut only = picked.clone().filter(|id| is_sign_in || is_named(id));
+        let can_ask = lock_prompts(&self.asking.prompts).can_choose_account();
+        if is_sign_in && unread.chosen && can_ask && !picked.as_ref().is_some_and(is_named) {
+            let mut named: Vec<_> = {
+                let mut storage = lock_shared_storage(&self.storage);
+                let allowed = unread.allowed.iter();
+                let read = allowed.filter_map(|id| storage.read(id).ok());
+                read.filter(|credential| credential.rp.id == site).collect()
+            };
+            let needs_user = match named.len() {
+                0 => picked.is_some(),
+                count => count > 1 || must_ask,
+            };
+            if needs_user {
+                only = self.choose(&site, &mut named, must_ask)?.or(only);
+            }
+        }
+        let may_use = only.as_ref().is_none_or(|only| only == id);
+        lock_unread(&self.unread).only = only;
+        Ok(may_use)
+    }
+
+    /// Let the user choose one of `credentials`, or tell that there is none. `None`: any, which a client that
+    /// asks by itself then does. If the user `must` choose, that is a no.
+    fn choose(
+        &self,
+        rp_id: &str,
+        credentials: &mut [Credential],
+        must: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        let can_ask = lock_prompts(&self.asking.prompts).can_choose_account();
+        match self.ask_account(rp_id, credentials) {
+            _ if credentials.is_empty() => Ok(None),
+            Some(Answer::Yes(chosen)) => Ok(Some(credentials[chosen].id.clone())),
+            None if !(must && can_ask) => Ok(None),
+            _ => self.refuse(),
+        }
+    }
+
+    /// The user chose none.
+    fn refuse<T>(&self) -> Result<T> {
+        info!("The user did not choose");
+        lock_unread(&self.unread).refused = true;
+        Err(soft_fido2::Error::Other)
     }
 
     /// Callbacks that ask through desktop notifications (used by tests; the service wires its
@@ -1264,13 +1550,38 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             }
         }
 
-        let answer = lock_prompts(&self.asking.prompts).user_verification(
-            info,
-            Some(rp),
-            user,
-            self.security_config.notification_timeout,
+        let kind = lock_unread(&self.unread).kind;
+        // Without a token it says "Verify for" the site.
+        let info = match kind {
+            RequestKind::Registration => REGISTER_PERMISSIONS[0],
+            RequestKind::SignIn => SIGN_IN_PERMISSION,
+            _ => info,
+        };
+        let is_registration = REGISTER_PERMISSIONS.contains(&info);
+        if kind == RequestKind::Other {
+            let for_registration = &self.asking.for_registration;
+            for_registration.store(is_registration, Ordering::Relaxed);
+        }
+        let chosen = if info == SIGN_IN_PERMISSION {
+            self.verify_by_choice(rp)
+        } else if is_registration {
+            self.verify_by_place(rp, user)
+        } else {
+            None
+        };
+        let answer = chosen.map_or_else(
+            || {
+                let answer = lock_prompts(&self.asking.prompts).user_verification(
+                    info,
+                    Some(rp),
+                    user,
+                    self.security_config.notification_timeout,
+                );
+                self.asking.note(&answer);
+                answer
+            },
+            Ok,
         );
-        self.asking.note(&answer);
         match answer {
             Ok(NotificationResult::Accepted) => {
                 info!("User verification via notification: accepted");
@@ -1299,18 +1610,30 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
     }
 
     fn write_credential(&self, credential: &CredentialRef) -> Result<()> {
+        let is_new;
         {
             let unread = lock_unread(&self.unread);
+            is_new = unread.kind == RequestKind::Registration;
             if unread.kind == RequestKind::Registration && unread.problem.is_some() {
                 warn!("No new credential: an excluded one may exist, but cannot be read");
                 return Err(soft_fido2::Error::Other);
             }
         }
         info!("Storing credential (COSE algorithm {})", credential.alg);
+        let place = match self.asking.place.get(credential.rp_id, true) {
+            _ if !is_new => None,
+            Some(place) => place,
+            // The store could not be read before the yes.
+            None => match self.ask_place(credential.rp_id, credential.user_name) {
+                Some(Ok(place)) => place,
+                Some(Err(_)) => return self.refuse(),
+                None => None,
+            },
+        };
 
         let mut storage = lock_shared_storage(&self.storage);
 
-        if let Err(e) = storage.write(*credential) {
+        if let Err(e) = storage.write_to(*credential, place.as_deref()) {
             let insecure = storage.insecure_credential_dirs();
             let blocked = storage.write_blocked(Some(credential.rp_id));
             // From the path index only: nothing is decrypted on this error path.
@@ -1337,6 +1660,9 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
         // Each question to a store that is down can take until its timeout, or ask the user again.
         if lock_unread(&self.unread).store_is_down() {
             return Err(soft_fido2::Error::Other);
+        }
+        if !self.may_use(cred_id)? {
+            return Ok(None);
         }
         let mut storage = lock_shared_storage(&self.storage);
 
@@ -1427,7 +1753,10 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             unread.keep = unread.ids.iter().find_map(|id| storage.reason_to_keep(id));
         }
 
+        drop(storage);
+
         info!("Total credentials found: {}", credentials.len());
+        self.keep_chosen(rp_id, &mut credentials)?;
         Ok(credentials)
     }
 
@@ -1823,7 +2152,7 @@ impl<
     }
 
     /// Create a new authenticator service with optional PIN storage and a custom key provider
-    #[cfg(feature = "tpm")]
+    #[cfg(any(feature = "tpm", feature = "rbw"))]
     pub fn with_pin_storage_and_key_provider(
         storage: S,
         pin_storage: Option<Arc<Mutex<P>>>,
@@ -1842,7 +2171,7 @@ impl<
     }
 
     /// Create a new authenticator service with shared (Arc-wrapped) storage and a custom key provider
-    #[cfg(feature = "tpm")]
+    #[cfg(any(feature = "tpm", feature = "rbw"))]
     pub fn with_shared_storage_and_key_provider(
         storage: Arc<Mutex<S>>,
         pin_storage: Option<Arc<Mutex<P>>>,
@@ -2725,6 +3054,8 @@ impl<
         }
 
         let mut unread = UnreadCredentials::during(request);
+        unread.for_registration =
+            unread.chosen && self.asking.for_registration.load(Ordering::Relaxed);
         if unread.kind != RequestKind::Other {
             // So that a site that can be listed again is read.
             lock_shared_storage(&self.storage).unlisted_sites();
@@ -2758,6 +3089,11 @@ impl<
         let corrected = unread.corrected(response_buffer);
         if let Some(status) = corrected {
             *response_buffer = vec![status as u8];
+        } else if unread.selected
+            && response_buffer.first() == Some(&(StatusCode::Success as u8))
+            && let Some(answer) = user_selected(response_buffer)
+        {
+            *response_buffer = answer;
         }
         match unread.kind {
             RequestKind::Probe => {
@@ -2775,7 +3111,7 @@ impl<
                 });
             }
             RequestKind::Registration | RequestKind::SignIn
-                if corrected.is_some() && !self.asking.is_cancelled() =>
+                if corrected.is_some() && !unread.refused && !self.asking.is_cancelled() =>
             {
                 let (title, reason) = Self::unread_message(&unread);
                 let mut prompts = lock_prompts(&self.asking.prompts);
@@ -2964,6 +3300,9 @@ mod pin_state_tests {
         meanwhile: Arc<Mutex<Option<Meanwhile>>>,
         /// What happens right after a yes.
         after_yes: Arc<Mutex<Option<Meanwhile>>>,
+        /// How it answers the choices of an account, and how many accounts each had. `None`: it cannot ask.
+        choices: Arc<Mutex<Option<Vec<Answer>>>>,
+        offered: Arc<Mutex<Vec<usize>>>,
     }
 
     impl Accepting {
@@ -2991,6 +3330,27 @@ mod pin_state_tests {
     }
 
     impl HumanPrompts for Accepting {
+        fn can_choose_account(&self) -> bool {
+            self.choices.lock().unwrap().is_some()
+        }
+
+        fn choose_account(&mut self, _: &str, accounts: &[Account], _: u32) -> Option<Answer> {
+            let mut choices = self.choices.lock().unwrap();
+            let choices = choices.as_mut()?;
+            self.offered.lock().unwrap().push(accounts.len());
+            Some(choices.remove(0))
+        }
+
+        fn choose_place(
+            &mut self,
+            site: &str,
+            _: Option<&str>,
+            places: &[Account],
+            timeout: u32,
+        ) -> Option<Answer> {
+            self.choose_account(site, places, timeout)
+        }
+
         fn user_presence(
             &mut self,
             _: &str,
@@ -3757,6 +4117,189 @@ mod pin_state_tests {
 
     const ALLOWED: i64 = 3;
     const EXCLUDED: i64 = 5;
+
+    #[test]
+    fn a_sign_in_uses_only_the_chosen_passkey() {
+        const YES: fn(usize) -> Answer = Answer::Yes;
+        let direct = sign_in(true, None);
+        let used = |response: &[u8]| {
+            let id = |id: &u8| {
+                response
+                    .windows(5)
+                    .any(|part| part == [0x44, *id, *id, *id, *id])
+            };
+            (response[0], [1, 2, 3].iter().copied().find(id))
+        };
+        let signed = |id| (0x00, Some(id));
+        let refused = (StatusCode::OperationDenied as u8, None);
+        let timeout = (StatusCode::UserActionTimeout as u8, None);
+        let nothing = (StatusCode::NoCredentials as u8, None);
+        // The passkeys that the site names, the answers, the result, and the number of accounts offered.
+        for (named, answers, result, offered) in [
+            (&[][..], vec![YES(1)], signed(2), vec![3]),
+            (&[], vec![Answer::No], timeout, vec![3]),
+            (&[2, 3], vec![YES(0)], signed(2), vec![2]),
+            (&[2], vec![YES(0)], signed(2), vec![1]),
+            (&[9], vec![YES(0)], nothing, vec![0]),
+        ] {
+            let (mut service, prompts) = damaged(&[1, 2, 3], &[], usize::MAX);
+            *prompts.choices.lock().unwrap() = Some(answers);
+            let request = match named {
+                [] => direct.clone(),
+                named => naming(&direct, ALLOWED, named),
+            };
+            assert_eq!(used(&answer(&mut service, &request)), result, "{named:?}");
+            assert_eq!(*prompts.offered.lock().unwrap(), offered, "{named:?}");
+            assert_eq!(*prompts.asked.lock().unwrap(), 0, "no other question");
+            assert!(prompts.told.lock().unwrap().is_empty());
+        }
+
+        // With a token, the choice comes before the site names any.
+        for (named, answers, result, offered) in [
+            (&[][..], vec![YES(1)], signed(2), vec![3]),
+            (&[], vec![Answer::No], timeout, vec![3]),
+            (&[1, 2, 3], vec![YES(1)], signed(2), vec![3]),
+            (&[1, 3], vec![YES(1), YES(0)], signed(1), vec![3, 2]),
+            (&[3], vec![YES(1), Answer::No], refused, vec![3, 1]),
+            (&[9], vec![YES(1), YES(0)], nothing, vec![3, 0]),
+        ] {
+            let (mut service, prompts) = damaged(&[1, 2, 3], &[], usize::MAX);
+            *prompts.choices.lock().unwrap() = Some(answers);
+            let found =
+                match platform::token(&mut service, 2, platform::Way::BuiltInUv, 0x02, Some(RP_ID))
+                {
+                    Err(status) => (status, None),
+                    Ok(token) => {
+                        let request = sign_in(false, Some(token));
+                        let request = match named {
+                            [] => request,
+                            named => naming(&request, ALLOWED, named),
+                        };
+                        used(&answer(&mut service, &request))
+                    }
+                };
+            assert_eq!(found, result, "{named:?} with a token");
+            assert_eq!(
+                *prompts.offered.lock().unwrap(),
+                offered,
+                "{named:?} with a token"
+            );
+            assert_eq!(*prompts.asked.lock().unwrap(), 0, "no other question");
+        }
+    }
+
+    #[test]
+    fn a_yes_to_something_else_is_none_to_a_sign_in() {
+        const YES: Answer = Answer::Yes(0);
+        let refused = StatusCode::OperationDenied as u8;
+        let run = |service: &mut AuthenticatorService<Damaged, LocalPinStorage>,
+                   permissions,
+                   late: Option<u8>,
+                   named: &[u8]| {
+            let way = platform::Way::BuiltInUv;
+            let token = platform::token(service, 2, way, permissions, Some(RP_ID)).unwrap();
+            if let Some(id) = late {
+                let mut new = crate::storage::local::tests::credential(id);
+                new.rp.id = RP_ID.into();
+                lock_shared_storage(&service.storage).stored.push(new);
+            }
+            let request = sign_in(false, Some(token));
+            let request = match named {
+                [] => request,
+                named => naming(&request, ALLOWED, named),
+            };
+            answer(service, &request)[0]
+        };
+        for named in [&[][..], &[1]] {
+            // Registration, for which the client can also sign in.
+            for (says, status) in [(YES, 0x00), (Answer::No, refused)] {
+                let (mut service, prompts) = damaged(&[1], &[], usize::MAX);
+                *prompts.choices.lock().unwrap() = Some(vec![says]);
+                assert_eq!(
+                    run(&mut service, 0x03, None, named),
+                    status,
+                    "{named:?} {says:?}"
+                );
+                assert_eq!(*prompts.offered.lock().unwrap(), [1]);
+                assert_eq!(*prompts.asked.lock().unwrap(), 1, "about the registration");
+            }
+            // There was none when the user was asked.
+            let (mut service, prompts) = damaged(&[], &[], usize::MAX);
+            *prompts.choices.lock().unwrap() = Some(vec![YES, Answer::No]);
+            assert_eq!(
+                run(&mut service, 0x02, Some(1), named),
+                refused,
+                "{named:?}"
+            );
+            assert_eq!(*prompts.offered.lock().unwrap(), [0, 1]);
+        }
+    }
+
+    #[test]
+    fn a_new_passkey_goes_where_the_user_chose() {
+        let entry = |id: &str| Entry {
+            id: id.to_string(),
+            name: "Example".to_string(),
+            user: String::new(),
+        };
+        let timeout = StatusCode::UserActionTimeout as u8;
+        for with_token in [false, true] {
+            for (entries, answer_with, status, saved_in, offered) in [
+                (&["a", "b"][..], Answer::Yes(0), 0x00, &[None][..], &[3][..]),
+                (&["a", "b"], Answer::Yes(2), 0x00, &[Some("b")], &[3]),
+                (&["a", "b"], Answer::No, timeout, &[], &[3]),
+                (&[], Answer::No, 0x00, &[None], &[]),
+            ] {
+                let mut store = Damaged::with(&[], &[]);
+                store.entries = entries.iter().map(|id| entry(id)).collect();
+                let saved = store.saved_in.clone();
+                let mut service = AuthenticatorService::with_pin_storage(
+                    store,
+                    None::<Arc<Mutex<LocalPinStorage>>>,
+                    SecurityConfig::default(),
+                    PinConfig::default(),
+                )
+                .unwrap();
+                let prompts = Accepting::default();
+                service.set_prompts(prompts.clone());
+                *prompts.choices.lock().unwrap() = Some(vec![answer_with]);
+                let found = if with_token {
+                    let way = platform::Way::BuiltInUv;
+                    match platform::token(&mut service, 2, way, 0x01, Some(RP_ID)) {
+                        Err(status) => status,
+                        Ok(token) => {
+                            let mut request = register();
+                            let ciborium::Value::Map(mut params) =
+                                ciborium::from_reader(&request[1..]).unwrap()
+                            else {
+                                panic!("not a map");
+                            };
+                            let hash = platform::authenticate(&token, &[1; 32]);
+                            params.push((8.into(), hash.into()));
+                            params.push((9.into(), 2.into()));
+                            request.truncate(1);
+                            ciborium::into_writer(&ciborium::Value::Map(params), &mut request)
+                                .unwrap();
+                            answer(&mut service, &request)[0]
+                        }
+                    }
+                } else {
+                    answer(
+                        &mut service,
+                        &register_with(vec![("rk", true.into()), ("uv", true.into())]),
+                    )[0]
+                };
+                let case = format!("{entries:?} {answer_with:?}, with a token: {with_token}");
+                assert_eq!(found, status, "{case}");
+                let saved: Vec<_> = saved.lock().unwrap().clone();
+                let saved: Vec<_> = saved.iter().map(Option::as_deref).collect();
+                assert_eq!(saved, saved_in, "{case}");
+                assert_eq!(*prompts.offered.lock().unwrap(), offered, "{case}");
+                let asked = usize::from(entries.is_empty());
+                assert_eq!(*prompts.asked.lock().unwrap(), asked, "{case}");
+            }
+        }
+    }
 
     #[test]
     fn a_sign_in_goes_past_a_passkey_that_cannot_be_opened() {
