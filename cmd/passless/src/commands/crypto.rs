@@ -450,8 +450,8 @@ pub fn audit(
     let (name, encrypted) = match &backend {
         BackendConfig::Local { .. } => ("local", false),
         BackendConfig::Pass { .. } => ("pass", true),
-        #[cfg(feature = "tpm")]
-        BackendConfig::Tpm { .. } => {
+        #[cfg(any(feature = "tpm", feature = "rbw"))]
+        _ => {
             return Err(Error::Config(
                 "Crypto audit currently supports only pass and local stores".into(),
             ));

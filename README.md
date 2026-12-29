@@ -113,6 +113,7 @@ options win over the file.
 | [`pass`](docs/PASS_AVAILABILITY.md) | GPG-encrypted files, synced with Git if you want. Works with pass-tomb and pass-coffin | Stable, the default |
 | [`local`](docs/ENCRYPTED_LOCAL_STORE.md) | Files in a folder, encrypted with a key that you create | **Set the key.** Without it the files are plain text, for testing only |
 | `tpm` | Files sealed by the TPM of this computer. The keys can also be made in the TPM: [portable](docs/TPM_PORTABLE.md) to other computers with a recovery seed, or [device-bound](docs/TPM_DEVICE_BOUND.md), without any backup | Experimental |
+| `rbw` | Login items of a Bitwarden or Vaultwarden vault, through [rbw-ng](https://github.com/TimotheFCN/rbw-ng) 1.20 or later, so other clients can use them too. Needs a build with `--features rbw`. It never deletes an item | Experimental |
 
 How this compares:
 

@@ -374,6 +374,9 @@ impl HumanStore {
             BackendConfig::Pass { .. } => "gpg",
             #[cfg(feature = "tpm")]
             BackendConfig::Tpm { .. } => "tpm",
+            // It has no credential files.
+            #[cfg(feature = "rbw")]
+            BackendConfig::Rbw { .. } => "",
         };
         Self {
             dir: backend.state_path(),

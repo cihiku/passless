@@ -36,6 +36,7 @@ agent = ["passless-core/agent", "dep:tungstenite", "dep:ureq"]
 experimental-ml-dsa = ["soft-fido2/experimental-ml-dsa", "soft-fido2-ctap/experimental-ml-dsa", "soft-fido2-crypto/experimental-ml-dsa"]
 agent-validation = ["agent"]
 sync = ["passless-core/sync", "dep:httpdate", "dep:ureq"]
+rbw = ["passless-core/rbw", "dep:ureq", "p256/pkcs8"]
 
 [dependencies]
 passless-core.workspace = true

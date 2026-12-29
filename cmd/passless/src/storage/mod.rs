@@ -10,6 +10,8 @@ pub mod local;
 mod lookup;
 pub mod pass;
 mod pass_refresh;
+#[cfg(feature = "rbw")]
+pub mod rbw;
 pub mod rp_id;
 #[cfg(feature = "tpm")]
 pub mod tpm;
@@ -594,6 +596,13 @@ pub trait CredentialStorage: Send + Sync {
         false
     }
 
+    /// Whether other clients use the passkeys of this store too, as those of a synced password manager.
+    /// They set what a site may compare from one sign-in to the next: no signature counter, the passkey
+    /// is backed up, and no extensions.
+    fn synced_by_vault(&self) -> bool {
+        false
+    }
+
     /// Begin a logical authenticator operation.
     ///
     /// Backends may use this boundary to batch persistence/synchronization work.
@@ -749,6 +758,10 @@ impl CredentialStorage for Box<dyn CredentialStorage> {
 
     fn opens_unasked(&self) -> bool {
         (**self).opens_unasked()
+    }
+
+    fn synced_by_vault(&self) -> bool {
+        (**self).synced_by_vault()
     }
 
     fn begin_operation(&mut self) -> Result<()> {

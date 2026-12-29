@@ -187,6 +187,8 @@ impl InstanceLock {
                 BackendConfig::Pass { .. } => "pass",
                 #[cfg(feature = "tpm")]
                 BackendConfig::Tpm { .. } => "tpm",
+                #[cfg(feature = "rbw")]
+                BackendConfig::Rbw { .. } => "rbw",
             },
             backend.state_path().display()
         );

@@ -552,8 +552,8 @@ fn open_human_store(
             );
             (Box::new(storage), Box::new(pin_storage))
         }
-        #[cfg(feature = "tpm")]
-        BackendConfig::Tpm { .. } => {
+        #[cfg(any(feature = "tpm", feature = "rbw"))]
+        _ => {
             return Err(Error::Config("not a `local` or `pass` store".to_string()));
         }
     };
@@ -908,6 +908,10 @@ fn run() -> Result<()> {
                     let result = run_with_service_and_lock(service, uhid, shutdown, operation_lock);
                     result.and(join_agent_runtime(agent_runtime))
                 }
+                #[cfg(feature = "rbw")]
+                BackendConfig::Rbw { .. } => Err(Error::Config(
+                    "the rbw backend has no agent mode".to_string(),
+                )),
                 #[cfg(feature = "tpm")]
                 BackendConfig::Tpm {
                     path,
@@ -1070,6 +1074,20 @@ fn run() -> Result<()> {
                 let service = AuthenticatorService::with_shared_storage(
                     store.storage,
                     Some(store.pin_storage),
+                    security_config,
+                    pin_config,
+                )?;
+                run_with_service(service, uhid, shutdown)
+            }
+            #[cfg(feature = "rbw")]
+            BackendConfig::Rbw { profile, path } => {
+                let storage = storage::rbw::RbwStorage::new(&profile, path.clone().into())?;
+                let cipher = daemon_store_cipher(&security_config)?;
+                let pin_storage = LocalPinStorage::new(path.into()).with_cipher(cipher)?;
+                let service = AuthenticatorService::with_pin_storage_and_key_provider(
+                    storage,
+                    Some(Arc::new(Mutex::new(pin_storage))),
+                    SoftwareCredentialKeyProvider,
                     security_config,
                     pin_config,
                 )?;

@@ -48,6 +48,44 @@ pub struct LocalBackendConfig {
     pub path: String,
 }
 
+/// Compute default path of what the rbw backend keeps
+#[cfg(feature = "rbw")]
+pub fn rbw_path() -> String {
+    dirs::data_dir()
+        .expect("Could not determine data directory: $XDG_DATA_HOME or $HOME/.local/share")
+        .join("passless/rbw")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// rbw (Bitwarden, Vaultwarden) backend configuration
+#[cfg(feature = "rbw")]
+#[derive(ClapSerde, Debug, Clone, Serialize, Deserialize, ConfigDoc)]
+#[group(id = "rbw-backend-config")]
+pub struct RbwBackendConfig {
+    /// The rbw profile with the vault; empty for that of RBW_PROFILE, or the default one
+    #[arg(
+        long = "rbw-profile",
+        env = "PASSLESS_RBW_PROFILE",
+        id = "rbw-profile",
+        value_name = "PROFILE"
+    )]
+    #[serde(default)]
+    #[default(String::new())]
+    pub profile: String,
+
+    /// Path to the directory with the PIN state, and the encrypted passkeys of the last sync
+    #[arg(
+        long = "rbw-path",
+        env = "PASSLESS_RBW_PATH",
+        id = "rbw-path",
+        value_name = "PATH"
+    )]
+    #[serde(default)]
+    #[default(rbw_path())]
+    pub path: String,
+}
+
 /// Compute default password-store path
 pub fn pass_store_path() -> String {
     dirs::home_dir()
@@ -648,7 +686,7 @@ impl SyncConfig {
 /// Note: Cannot derive Clone/Debug because it has #[clap_serde] fields
 #[derive(ClapSerde, Serialize, Deserialize, Debug, ConfigDoc)]
 pub struct AppConfig {
-    /// Storage backend type: pass, tpm (experimental), or local (plaintext files unless an encryption key is set)
+    /// Storage backend type: pass, tpm (experimental), rbw, or local (plaintext files unless an encryption key is set)
     #[arg(short = 't', long = "backend-type", env = "PASSLESS_BACKEND_TYPE")]
     #[serde(default)]
     #[default("pass".to_string())]
@@ -717,6 +755,12 @@ pub struct AppConfig {
     #[command(flatten)]
     pub local: LocalBackendConfig,
 
+    /// rbw backend configuration
+    #[cfg(feature = "rbw")]
+    #[clap_serde]
+    #[command(flatten)]
+    pub rbw: RbwBackendConfig,
+
     /// Security hardening configuration
     #[clap_serde]
     #[command(flatten)]
@@ -750,6 +794,11 @@ pub enum BackendConfig {
         tcti: String,
         portable: bool,
         device_bound: bool,
+    },
+    #[cfg(feature = "rbw")]
+    Rbw {
+        profile: String,
+        path: String,
     },
 }
 
@@ -802,6 +851,8 @@ impl BackendConfig {
             } => Self::canonicalize_path(&Path::new(store_path).join(path)),
             #[cfg(feature = "tpm")]
             BackendConfig::Tpm { path, .. } => Self::canonicalize_path(Path::new(path)),
+            #[cfg(feature = "rbw")]
+            BackendConfig::Rbw { path, .. } => Self::canonicalize_path(Path::new(path)),
         }
     }
 
@@ -816,6 +867,8 @@ impl BackendConfig {
             }
             #[cfg(feature = "tpm")]
             BackendConfig::Tpm { path, .. } => path.clone(),
+            #[cfg(feature = "rbw")]
+            BackendConfig::Rbw { path, .. } => path.clone(),
         }
     }
 
@@ -868,6 +921,12 @@ impl BackendConfig {
                 }
                 Ok(())
             }
+            #[cfg(feature = "rbw")]
+            BackendConfig::Rbw { profile, .. } if profile.contains('/') => Err(Error::Config(
+                format!("The name of an rbw profile has no '/', got '{profile}'"),
+            )),
+            #[cfg(feature = "rbw")]
+            BackendConfig::Rbw { .. } => Ok(()),
         }
     }
 }
@@ -950,8 +1009,13 @@ impl AppConfig {
                 portable: self.tpm.portable,
                 device_bound: self.tpm.device_bound,
             }),
+            #[cfg(feature = "rbw")]
+            "rbw" => Ok(BackendConfig::Rbw {
+                profile: self.rbw.profile.clone(),
+                path: self.rbw.path.clone(),
+            }),
             _ => Err(crate::error::Error::Config(format!(
-                "Invalid backend_type '{}'. Must be one of: local, pass, tpm",
+                "Invalid backend_type '{}'. Must be one of: local, pass, tpm, rbw",
                 self.backend_type
             ))),
         }

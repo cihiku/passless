@@ -2065,7 +2065,7 @@ impl<
     K: CredentialKeyProvider + Send + Sync + 'static,
 > AuthenticatorService<S, P, K>
 {
-    #[cfg(feature = "tpm")]
+    #[cfg(any(feature = "tpm", feature = "rbw"))]
     #[allow(clippy::too_many_arguments)]
     fn build_authenticator_with_key_provider(
         storage: Arc<Mutex<S>>,
@@ -2092,6 +2092,7 @@ impl<
             make_cred_uv_not_required: Some(true),
         };
 
+        let synced_by_vault = lock_shared_storage(&storage).synced_by_vault();
         let config = AuthenticatorConfig::builder()
             .aaguid([
                 0x66, 0x69, 0x64, 0x6F, 0x2E, 0x70, 0x61, 0x73, 0x73, 0x6C, 0x65, 0x73, 0x73, 0x2E,
@@ -2107,15 +2108,24 @@ impl<
                 CtapCommand::Selection,
             ])
             .max_credentials(100)
-            .extensions(vec!["credProtect".to_string()])
+            .extensions(if synced_by_vault {
+                Vec::new()
+            } else {
+                vec!["credProtect".to_string()]
+            })
             .firmware_version(*VERSION)
             .constant_sign_count(
-                security_config.signature_counter_mode() == SignatureCounter::Constant,
+                synced_by_vault
+                    || security_config.signature_counter_mode() == SignatureCounter::Constant,
             )
-            .default_credential_backup_state(new_credential_backup_state(
-                security_config.enable_credential_backup,
-                &key_provider.provider_id(),
-            ))
+            .default_credential_backup_state(if synced_by_vault {
+                CredentialBackupState::BackedUp
+            } else {
+                new_credential_backup_state(
+                    security_config.enable_credential_backup,
+                    &key_provider.provider_id(),
+                )
+            })
             .algorithms(vec![-7])
             .max_pin_retries(pin_config.max_retries)
             .auto_lock_timeout(pin_config.auto_lock_timeout)
