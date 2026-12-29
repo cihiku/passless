@@ -838,7 +838,9 @@ pub(crate) mod tests {
         /// Cannot be listed from the next read on, as after a refresh of the index.
         pub(crate) closing: Vec<String>,
         pub(crate) entries: Vec<Entry>,
+        /// Until something is read, which asks for the password.
         pub(crate) is_locked_vault: bool,
+        is_unlocked: bool,
         /// Where the new ones went.
         pub(crate) saved_in: Arc<std::sync::Mutex<Vec<Option<String>>>>,
         left: VecDeque<soft_fido2::Credential>,
@@ -855,6 +857,7 @@ pub(crate) mod tests {
                 closing: Vec::new(),
                 entries: Vec::new(),
                 is_locked_vault: false,
+                is_unlocked: false,
                 saved_in: Arc::default(),
                 copies: OtherCopies::default(),
                 keep: None,
@@ -873,6 +876,7 @@ pub(crate) mod tests {
             credential: Option<soft_fido2::Credential>,
         ) -> Result<soft_fido2::Credential> {
             self.reads.fetch_add(1, Ordering::Relaxed);
+            self.is_unlocked = true;
             if self.answers == 0 {
                 return Err(soft_fido2::Error::Other);
             }
@@ -886,7 +890,7 @@ pub(crate) mod tests {
 
     impl CredentialStorage for Damaged {
         fn opens_unasked(&self) -> bool {
-            !self.is_locked_vault
+            !self.is_locked_vault || self.is_unlocked
         }
 
         fn synced_by_vault(&self) -> bool {
@@ -919,6 +923,7 @@ pub(crate) mod tests {
             Ok(())
         }
         fn entries(&mut self, _rp_id: &str) -> Result<Vec<Entry>> {
+            self.is_unlocked = true;
             Ok(self.entries.clone())
         }
         fn write_to(&mut self, cred: soft_fido2::CredentialRef, entry: Option<&str>) -> Result<()> {

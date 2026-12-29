@@ -1145,17 +1145,28 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
     }
 
     /// Ask where to save a new passkey: by itself (`Some(None)`), or in one of the entries that the store has
-    /// for the site. `None`: there is nothing to choose, or nobody can ask.
-    fn ask_place(&self, rp_id: &str, user: Option<&str>) -> Option<Result<Option<String>>> {
+    /// for the site. `None`: there is nothing to choose, or nobody can ask. Only if the user `agreed` before,
+    /// a store that is locked can ask for its password.
+    fn ask_place(
+        &self,
+        rp_id: &str,
+        user: Option<&str>,
+        agreed: bool,
+    ) -> Option<Result<Option<String>>> {
         if !lock_prompts(&self.asking.prompts).can_choose_account() {
             return None;
         }
         let mut entries = {
             let mut storage = lock_shared_storage(&self.storage);
-            if !storage.opens_unasked() {
+            if !agreed && !storage.opens_unasked() {
                 return None;
             }
-            storage.entries(rp_id).ok()?
+            match storage.entries(rp_id) {
+                Ok(entries) => entries,
+                // To save it would ask for the password again, and not where to.
+                Err(e) if agreed => return Some(Err(e)),
+                Err(_) => return None,
+            }
         };
         entries.truncate(MOST_ACCOUNTS - 1);
         if entries.is_empty() {
@@ -1188,7 +1199,25 @@ impl<S: CredentialStorage, P: PinStorage> PasslessCallbacks<S, P> {
     /// Verify the user for a registration by the choice of the place, as [`Self::verify_by_choice`].
     fn verify_by_place(&self, rp_id: &str, user: Option<&str>) -> Option<NotificationResult> {
         rp_id.parse::<crate::storage::ValidatedRpId>().ok()?;
-        let answer = match self.ask_place(rp_id, user)? {
+        let is_locked = {
+            let storage = lock_shared_storage(&self.storage);
+            storage.synced_by_vault() && !storage.opens_unasked()
+        };
+        // Else the user would agree without a word about where to.
+        if is_locked && lock_prompts(&self.asking.prompts).can_choose_account() {
+            let limit = self.security_config.notification_timeout;
+            let answer = lock_prompts(&self.asking.prompts).user_verification(
+                "Unlock the vault",
+                Some(rp_id),
+                None,
+                limit,
+            );
+            self.asking.note(&answer);
+            if answer != Ok(NotificationResult::Accepted) {
+                return Some(NotificationResult::Dismissed);
+            }
+        }
+        let answer = match self.ask_place(rp_id, user, is_locked)? {
             Ok(place) => {
                 self.asking.place.set(rp_id, place);
                 NotificationResult::Accepted
@@ -1639,7 +1668,7 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             _ if !is_new => None,
             Some(place) => place,
             // The store could not be read before the yes.
-            None => match self.ask_place(credential.rp_id, credential.user_name) {
+            None => match self.ask_place(credential.rp_id, credential.user_name, true) {
                 Some(Ok(place)) => place,
                 Some(Err(_)) => return self.refuse(),
                 None => None,
@@ -4316,13 +4345,23 @@ mod pin_state_tests {
         };
         let timeout = StatusCode::UserActionTimeout as u8;
         for with_token in [false, true] {
-            for (entries, answer_with, status, saved_in, offered) in [
-                (&["a", "b"][..], Answer::Yes(0), 0x00, &[None][..], &[3][..]),
-                (&["a", "b"], Answer::Yes(2), 0x00, &[Some("b")], &[3]),
-                (&["a", "b"], Answer::No, timeout, &[], &[3]),
-                (&[], Answer::No, 0x00, &[None], &[]),
+            for (entries, is_locked, answer_with, status, saved_in, offered) in [
+                (
+                    &["a", "b"][..],
+                    false,
+                    Answer::Yes(0),
+                    0x00,
+                    &[None][..],
+                    &[3][..],
+                ),
+                (&["a", "b"], false, Answer::Yes(2), 0x00, &[Some("b")], &[3]),
+                (&["a", "b"], false, Answer::No, timeout, &[], &[3]),
+                (&[], false, Answer::No, 0x00, &[None], &[]),
+                (&["a", "b"], true, Answer::Yes(2), 0x00, &[Some("b")], &[3]),
+                (&["a", "b"], true, Answer::No, timeout, &[], &[3]),
             ] {
                 let mut store = Damaged::with(&[], &[]);
+                store.is_locked_vault = is_locked;
                 store.entries = entries.iter().map(|id| entry(id)).collect();
                 let saved = store.saved_in.clone();
                 let mut service = AuthenticatorService::with_pin_storage(
@@ -4361,13 +4400,15 @@ mod pin_state_tests {
                         &register_with(vec![("rk", true.into()), ("uv", true.into())]),
                     )[0]
                 };
-                let case = format!("{entries:?} {answer_with:?}, with a token: {with_token}");
+                let case = format!(
+                    "{entries:?} {answer_with:?}, with a token: {with_token}, locked: {is_locked}"
+                );
                 assert_eq!(found, status, "{case}");
                 let saved: Vec<_> = saved.lock().unwrap().clone();
                 let saved: Vec<_> = saved.iter().map(Option::as_deref).collect();
                 assert_eq!(saved, saved_in, "{case}");
                 assert_eq!(*prompts.offered.lock().unwrap(), offered, "{case}");
-                let asked = usize::from(entries.is_empty());
+                let asked = usize::from(entries.is_empty() || is_locked);
                 assert_eq!(*prompts.asked.lock().unwrap(), asked, "{case}");
             }
         }
