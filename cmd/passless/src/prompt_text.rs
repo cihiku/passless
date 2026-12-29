@@ -44,22 +44,18 @@ pub(crate) fn sanitize_line(input: &str, max_bytes: usize) -> String {
 }
 
 /// Keep what is shown to the user plain: RP IDs come from relying parties, so anything outside a
-/// conservative set (control characters, markup) is replaced and the length is capped.
+/// conservative set (control characters, markup) is replaced and the length is capped. The end stays: it says
+/// whose site it is.
 pub fn display_rp_id(rp_id: &str) -> String {
     const MAX_CHARS: usize = 64;
-    let mut shown: String = rp_id
-        .chars()
-        .take(MAX_CHARS)
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_' | '/' | '@' | '+') {
-                c
-            } else {
-                '?'
-            }
-        })
-        .collect();
-    if rp_id.chars().count() > MAX_CHARS {
-        shown.push_str("...");
-    }
-    shown
+    let hidden = rp_id.chars().count().saturating_sub(MAX_CHARS);
+    let shown = rp_id.chars().skip(hidden).map(|c| {
+        if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_' | '/' | '@' | '+') {
+            c
+        } else {
+            '?'
+        }
+    });
+    let dots = if hidden > 0 { "..." } else { "" };
+    dots.chars().chain(shown).collect()
 }

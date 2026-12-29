@@ -858,6 +858,10 @@ mod tests {
         assert!(!shown.contains('<') && !shown.contains('\n') && !shown.contains('&'));
         let long = "a".repeat(200);
         assert!(display_rp_id(&long).len() <= 67);
+        assert!(
+            display_rp_id(&format!("accounts.google.com.{long}.evil.example"))
+                .ends_with("a.evil.example")
+        );
     }
 
     #[test]

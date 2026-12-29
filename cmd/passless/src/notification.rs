@@ -262,11 +262,15 @@ fn show_confirmation_notification(
         return Ok(NotificationResult::Accepted);
     }
 
-    let question = json!({
-        "operation": operation,
-        "site": relying_party.map(|site| if site == "*" { site.into() } else { display_rp_id(site) }),
-        "user": user.map(|user| sanitize_line(user, 64)),
+    let relying_party = relying_party.map(|site| {
+        if site == "*" {
+            site.into()
+        } else {
+            display_rp_id(site)
+        }
     });
+    let user = user.map(|user| sanitize_line(user, 64));
+    let question = json!({ "operation": operation, "site": relying_party, "user": user });
     if let Some(answer) = prompt_command::ask(question, 0, timeout_seconds, is_wanted) {
         return Ok(match answer {
             Answer::Yes(_) => NotificationResult::Accepted,

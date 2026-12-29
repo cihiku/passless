@@ -71,7 +71,8 @@ pub fn ask(
     );
     let mut noes = NOES.lock().unwrap_or_else(PoisonError::into_inner);
     *noes = match answer {
-        Some(Answer::No) if is_wanted() => [Some(Instant::now()), noes[0]],
+        // Also if it was withdrawn: a page can do that itself.
+        Some(Answer::No) => [Some(Instant::now()), noes[0]],
         _ => [None; 2],
     };
     answer
