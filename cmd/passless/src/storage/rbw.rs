@@ -24,6 +24,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine;
@@ -41,6 +42,8 @@ const CACHE_FILE: &str = "passkeys.json";
 const FRESH: Duration = Duration::from_secs(10 * 60);
 /// The same, for a passkey that is not among them: it may be new.
 const FRESH_IF_MISSING: Duration = Duration::from_secs(30);
+/// The agent does not sync for each value that stays unknown to it.
+const RESYNC: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 /// What rbw sends. A server leaves out what it thinks an older client does not know.
@@ -408,6 +411,8 @@ struct Rbw {
     cache_dir: PathBuf,
     socket: PathBuf,
     http: ureq::Agent,
+    /// When the agent last had to sync.
+    synced: Mutex<Option<Instant>>,
 }
 
 impl Rbw {
@@ -441,6 +446,7 @@ impl Rbw {
             socket: dir(dirs::runtime_dir(), "XDG_RUNTIME_DIR")?.join("socket"),
             profile,
             http: http.into(),
+            synced: Mutex::default(),
         })
     }
 
@@ -563,11 +569,20 @@ impl Rbw {
     fn decrypt_many(&self, items: Vec<Value>) -> Result<Vec<Result<Zeroizing<String>>>> {
         let count = items.len();
         let action = json!({ "type": "DecryptMany", "items": items });
-        let Answer::DecryptMany { plaintexts } = self.ask(action)? else {
-            return Err("rbw-agent: not the answer to this question".to_string());
+        let ask = || match self.ask(action.clone())? {
+            Answer::DecryptMany { plaintexts } if plaintexts.len() == count => Ok(plaintexts),
+            _ => Err("rbw-agent: not the answer to this question".to_string()),
         };
-        if plaintexts.len() != count {
-            return Err("rbw-agent: an answer is missing".to_string());
+        let mut plaintexts = ask()?;
+        // Since 1.21, the agent decrypts only what it has seen in a sync of its own.
+        let is_stale =
+            |it: &Plaintext| matches!(it, Plaintext::Err(e) if e.code["code"] == "stale_value");
+        let mut synced = self.synced.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_due = synced.is_none_or(|at| at.elapsed() > RESYNC);
+        if is_due && plaintexts.iter().any(is_stale) {
+            self.run("sync")?;
+            *synced = Some(Instant::now());
+            plaintexts = ask()?;
         }
         let text = |plaintext| match plaintext {
             Plaintext::Ok(text) => Ok(Zeroizing::new(text)),
@@ -790,6 +805,8 @@ enum Plaintext {
 #[derive(Deserialize)]
 struct DecryptError {
     error: String,
+    #[serde(default)]
+    code: Value,
 }
 
 fn read_json(path: &Path) -> Result<Value> {

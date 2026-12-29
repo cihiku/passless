@@ -1,0 +1,208 @@
+diff --git a/src/api.rs b/src/api.rs
+index 21aa4c9..d600b9a 100644
+--- a/src/api.rs
++++ b/src/api.rs
+@@ -769,6 +769,7 @@ impl SyncResCipher {
+             read_only: self.edit == Some(false),
+             blob: None,
+             attachments: Some(self.attachments()),
++            passkeys: self.passkeys(),
+         })
+     }
+ 
+@@ -806,6 +807,18 @@ impl SyncResCipher {
+             .collect()
+     }
+ 
++    // Those that aren't encrypted, such as dates, don't matter to the agent.
++    fn passkeys(&self) -> Vec<String> {
++        let passkeys = self.login.as_ref().and_then(|it| it.passkeys.as_ref());
++        passkeys
++            .into_iter()
++            .flatten()
++            .filter_map(serde_json::Value::as_object)
++            .flat_map(serde_json::Map::values)
++            .filter_map(|value| value.as_str().map(str::to_string))
++            .collect()
++    }
++
+     // The blob of a sealed item, which Bitwarden's clients and servers tell
+     // by its format version: `data` holds something else in other ciphers.
+     fn sealed_data(&self) -> Option<&str> {
+@@ -892,6 +905,7 @@ impl SyncResCipher {
+             read_only: self.edit == Some(false),
+             blob: Some(blob.to_string()),
+             attachments: Some(self.attachments()),
++            passkeys: self.passkeys(),
+         })
+     }
+ }
+@@ -1074,6 +1088,14 @@ struct CipherLogin {
+     totp: Option<String>,
+     #[serde(rename = "Uris", alias = "uris")]
+     uris: Option<Vec<CipherLoginUri>>,
++    // never sent: an edit keeps those that the server has
++    #[serde(
++        rename = "Fido2Credentials",
++        alias = "fido2Credentials",
++        default,
++        skip_serializing
++    )]
++    passkeys: Option<Vec<serde_json::Value>>,
+ }
+ 
+ #[derive(serde::Serialize, serde::Deserialize, Debug, Clone)]
+@@ -1324,6 +1346,7 @@ fn cipher_req_data(data: &crate::db::EntryData) -> CipherReqData {
+                 password: password.clone(),
+                 totp: totp.clone(),
+                 uris,
++                passkeys: None,
+             };
+             CipherReqData {
+                 login: Some(login),
+diff --git a/src/bin/rbw-agent/actions.rs b/src/bin/rbw-agent/actions.rs
+index 4925fb3..844ce6e 100644
+--- a/src/bin/rbw-agent/actions.rs
++++ b/src/bin/rbw-agent/actions.rs
+@@ -3037,6 +3037,7 @@ mod test {
+             read_only: false,
+             blob: None,
+             attachments: None,
++            passkeys: vec![],
+         }
+     }
+ 
+diff --git a/src/bin/rbw-agent/reprompt.rs b/src/bin/rbw-agent/reprompt.rs
+index c243972..2c5078e 100644
+--- a/src/bin/rbw-agent/reprompt.rs
++++ b/src/bin/rbw-agent/reprompt.rs
+@@ -122,6 +122,9 @@ impl Known {
+                 };
+                 known.add(value, closing);
+             }
++            for value in &entry.passkeys {
++                known.add(value, None);
++            }
+             if let Some(folder) = &entry.folder {
+                 known.add(folder, None);
+             }
+@@ -514,6 +517,7 @@ mod test {
+             read_only: false,
+             blob: None,
+             attachments: None,
++            passkeys: vec![],
+         }
+     }
+ 
+@@ -651,6 +655,16 @@ mod test {
+         }
+     }
+ 
++    #[test]
++    fn passkeys_are_known() {
++        let keys = keys(37);
++        let value = encrypt(&keys, "passkey");
++        let mut entries = entries(&keys);
++        assert_eq!(closing(&known(&entries), &value), Some(Closed::Unknown));
++        entries[0].passkeys = vec![value.clone(), "2026-12-29".to_string()];
++        assert_eq!(closing(&known(&entries), &value), None);
++    }
++
+     fn known(entries: &[rbw::db::Entry]) -> Known {
+         Known::new(entries, &[], &[], &[])
+     }
+diff --git a/src/bin/rbw/commands.rs b/src/bin/rbw/commands.rs
+index 86bc123..3e71b62 100644
+--- a/src/bin/rbw/commands.rs
++++ b/src/bin/rbw/commands.rs
+@@ -6018,6 +6018,7 @@ pub fn new_entry(
+         read_only: false,
+         blob: None,
+         attachments: None,
++        passkeys: vec![],
+     }
+ }
+ 
+@@ -9311,6 +9312,7 @@ mod test {
+             read_only: false,
+             blob: None,
+             attachments: None,
++            passkeys: vec![],
+         }
+     }
+ 
+@@ -10267,6 +10269,7 @@ mod test {
+                 read_only: false,
+                 blob: None,
+                 attachments: None,
++                passkeys: vec![],
+             },
+             DecryptedSearchCipher {
+                 id: id.to_string(),
+@@ -10751,6 +10754,7 @@ mod test_editable_fields {
+             read_only: false,
+             blob: None,
+             attachments: None,
++            passkeys: vec![],
+         }
+     }
+ 
+diff --git a/src/bin/rbw/items.rs b/src/bin/rbw/items.rs
+index 8bc757a..f308b6b 100644
+--- a/src/bin/rbw/items.rs
++++ b/src/bin/rbw/items.rs
+@@ -1642,6 +1642,7 @@ mod test {
+                 read_only: false,
+                 blob: None,
+                 attachments: None,
++                passkeys: vec![],
+             })
+             .collect()
+     }
+diff --git a/src/bin/rbw/orgs.rs b/src/bin/rbw/orgs.rs
+index 494240e..2045301 100644
+--- a/src/bin/rbw/orgs.rs
++++ b/src/bin/rbw/orgs.rs
+@@ -548,6 +548,7 @@ pub mod test {
+             read_only: false,
+             blob: None,
+             attachments: None,
++            passkeys: vec![],
+         }
+     }
+ 
+diff --git a/src/blob/tests.rs b/src/blob/tests.rs
+index 217fb28..4f31220 100644
+--- a/src/blob/tests.rs
++++ b/src/blob/tests.rs
+@@ -23,6 +23,7 @@ fn entry(data: EntryData) -> Entry {
+         read_only: false,
+         blob: None,
+         attachments: None,
++        passkeys: vec![],
+     }
+ }
+ 
+diff --git a/src/db.rs b/src/db.rs
+index d0c5d50..7b82c4d 100644
+--- a/src/db.rs
++++ b/src/db.rs
+@@ -43,6 +43,10 @@ pub struct Entry {
+     // them until the next sync.
+     #[serde(default, skip_serializing_if = "Option::is_none")]
+     pub attachments: Option<Vec<Attachment>>,
++    // The encrypted values of a login's passkeys. rbw doesn't use them, but
++    // the agent decrypts only what it knows, and other programs ask it to.
++    #[serde(default, skip_serializing_if = "Vec::is_empty")]
++    pub passkeys: Vec<String>,
+ }
+ 
+ impl Entry {
+@@ -1169,6 +1173,7 @@ mod tests {
+             read_only: false,
+             blob: None,
+             attachments: None,
++            passkeys: vec![],
+         });
+         let file = tempfile::NamedTempFile::new().unwrap();
+         std::fs::write(file.path(), serde_json::to_string(&db).unwrap())
