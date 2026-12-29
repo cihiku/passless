@@ -386,6 +386,21 @@ fn is_for(uri: &str, rp_id: &str) -> bool {
     host == site || is_in(&host, &site) || is_in(&site, &host)
 }
 
+/// Whether an item with this name is for the site `rp_id`: it has the name of the site, as `Example (work)` for
+/// `login.example.com`.
+fn is_named_for(item: &str, rp_id: &str) -> bool {
+    let site = rp_id.to_ascii_lowercase();
+    let mut labels = site.rsplit('.').skip(1);
+    // Not the `co` of `example.co.uk`.
+    let label = labels.find(|label| !["ac", "co", "com", "gov", "net", "org"].contains(label));
+    let is_letter = |c: char| c.is_alphanumeric();
+    let item = item.to_lowercase();
+    label.is_some_and(|label| {
+        item.split(|c| !is_letter(c)).any(|word| word == label)
+            || label.len() > 3 && item.replace(|c| !is_letter(c), "").contains(label)
+    })
+}
+
 /// The files of an rbw profile, and its agent.
 struct Rbw {
     profile: Option<String>,
@@ -561,7 +576,7 @@ impl Rbw {
         Ok(plaintexts.into_iter().map(text).collect())
     }
 
-    /// Those of `logins` that are for the site `rp_id`.
+    /// Those of `logins` that are for the site `rp_id`, first those with its address.
     fn entries_of(&self, logins: &[Login], rp_id: &str) -> Result<Vec<Entry>> {
         let field = |login: &Login, text: &Value| json!({ "cipherstring": text, "entry_key": login.key, "org_id": null });
         let uris = logins
@@ -574,6 +589,14 @@ impl Rbw {
         for ((login, _), uri) in uris.iter().zip(texts) {
             let is_new = found.last().is_none_or(|last| last.id != login.id);
             if is_new && uri.is_ok_and(|uri| is_for(&uri, rp_id)) {
+                found.push(login);
+            }
+        }
+        let with_address = found.len();
+        let names = logins.iter().map(|login| field(login, &login.name));
+        for (login, name) in logins.iter().zip(self.decrypt_many(names.collect())?) {
+            let is_new = found[..with_address].iter().all(|it| it.id != login.id);
+            if is_new && name.is_ok_and(|name| is_named_for(&name, rp_id)) {
                 found.push(login);
             }
         }
@@ -590,7 +613,10 @@ impl Rbw {
                 user: next(),
             });
         }
-        entries.sort_by(|a, b| (&a.name, &a.user).cmp(&(&b.name, &b.user)));
+        let (with_address, others) = entries.split_at_mut(with_address);
+        for part in [with_address, others] {
+            part.sort_by(|a, b| (&a.name, &a.user).cmp(&(&b.name, &b.user)));
+        }
         Ok(entries)
     }
 
@@ -866,6 +892,28 @@ mod tests {
             "",
         ] {
             assert!(!is_for(uri, "example.com"), "{uri}");
+        }
+    }
+
+    #[test]
+    fn an_item_can_have_the_name_of_a_site() {
+        for (name, site) in [
+            ("Example", "example.com"),
+            ("my example.com (work)", "login.example.com"),
+            ("The Example Shop", "example.co.uk"),
+            ("Big-Example 2", "bigexample.org"),
+            ("X", "x.com"),
+        ] {
+            assert!(is_named_for(name, site), "{name}, {site}");
+        }
+        for (name, site) in [
+            ("Xbox", "x.com"),
+            ("Company", "example.com"),
+            ("com", "example.com"),
+            ("", "example.com"),
+            ("localhost", "localhost"),
+        ] {
+            assert!(!is_named_for(name, site), "{name}, {site}");
         }
     }
 
