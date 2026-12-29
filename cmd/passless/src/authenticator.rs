@@ -98,6 +98,19 @@ const CTAP_RESET: u8 = 0x07;
 const CTAP_CREDENTIAL_MANAGEMENT: u8 = 0x0a;
 const DELETE_CREDENTIAL_SUBCOMMAND: i64 = 0x06;
 
+/// `request` without pinUvAuthParam and its protocol. With them, soft-fido2 says in the answer to a silent
+/// sign-in that the user was there.
+fn without_token(request: &[u8]) -> Option<Vec<u8>> {
+    let (command, params) = request.split_first()?;
+    let ciborium::Value::Map(mut params) = ciborium::from_reader(params).ok()? else {
+        return None;
+    };
+    params.retain(|(key, _)| *key != 6.into() && *key != 7.into());
+    let mut request = vec![*command];
+    ciborium::into_writer(&ciborium::Value::Map(params), &mut request).ok()?;
+    Some(request)
+}
+
 /// What a request is for, as far as [`UnreadCredentials`] needs it.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum RequestKind {
@@ -919,7 +932,7 @@ struct Asking {
     picked: Chosen<Option<Vec<u8>>>,
     /// The [`Entry`] that the user chose for a new passkey. `None`: none, but a new one.
     place: Chosen<Option<String>>,
-    /// Whether the token that the client has now was asked for with one of [`REGISTER_PERMISSIONS`].
+    /// Whether the token that the client has now was asked for with more than [`SIGN_IN_PERMISSION`].
     for_registration: Arc<AtomicBool>,
 }
 
@@ -1558,10 +1571,6 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             _ => info,
         };
         let is_registration = REGISTER_PERMISSIONS.contains(&info);
-        if kind == RequestKind::Other {
-            let for_registration = &self.asking.for_registration;
-            for_registration.store(is_registration, Ordering::Relaxed);
-        }
         let chosen = if info == SIGN_IN_PERMISSION {
             self.verify_by_choice(rp)
         } else if is_registration {
@@ -1586,6 +1595,12 @@ impl<S: CredentialStorage, P: PinStorage> AuthenticatorCallbacks for PasslessCal
             Ok(NotificationResult::Accepted) => {
                 info!("User verification via notification: accepted");
                 lock_unread(&self.unread).chosen = true;
+                // Without a yes, the client keeps the token that it has.
+                if kind == RequestKind::Other {
+                    let is_for_more = info != SIGN_IN_PERMISSION;
+                    let for_registration = &self.asking.for_registration;
+                    for_registration.store(is_for_more, Ordering::Relaxed);
+                }
                 Ok(UvResult::AcceptedWithUp)
             }
             Ok(NotificationResult::Denied) => {
@@ -3063,7 +3078,18 @@ impl<
             return Ok(());
         }
 
+        // The vault would keep its passkeys, but the PIN would be gone.
+        if request.first() == Some(&CTAP_RESET)
+            && lock_shared_storage(&self.storage).synced_by_vault()
+        {
+            response_buffer.push(StatusCode::OperationDenied as u8);
+            return Ok(());
+        }
+
         let mut unread = UnreadCredentials::during(request);
+        let is_silent = matches!(unread.kind, RequestKind::Probe | RequestKind::Lookup);
+        let silent = is_silent.then(|| without_token(request)).flatten();
+        let request = silent.as_deref().unwrap_or(request);
         unread.for_registration =
             unread.chosen && self.asking.for_registration.load(Ordering::Relaxed);
         if unread.kind != RequestKind::Other {
@@ -3087,6 +3113,16 @@ impl<
                 let (title, reason) = Self::unread_message(&probed);
                 lock_prompts(&self.asking.prompts).storage_problem(&title, &reason);
             }
+        }
+        if (is_silent || !unread.chosen) && !self.may_unlock(unread.site.as_deref()) {
+            if unread.kind == RequestKind::Probe {
+                // The passkey may be there.
+                unread.note_status(StatusCode::Other);
+                let at = Instant::now();
+                self.probed = Some(Probed { unread, at });
+            }
+            response_buffer.push(StatusCode::OperationDenied as u8);
+            return Ok(());
         }
         *lock_unread(&self.unread) = unread;
         let result = if request.first() == Some(&CTAP_GET_ASSERTION) {
@@ -3138,6 +3174,32 @@ impl<
             _ => {}
         }
         Ok(())
+    }
+
+    /// Whether a request for `site` that the user has not agreed to can read a vault. When it is locked, that asks
+    /// for the master password, and a page could have that asked at any time.
+    fn may_unlock(&self, site: Option<&str>) -> bool {
+        let Some(site) = site else {
+            return true;
+        };
+        {
+            let storage = lock_shared_storage(&self.storage);
+            if !storage.synced_by_vault() || storage.opens_unasked() {
+                return true;
+            }
+        }
+        let limit = self.notification_timeout;
+        let mut prompts = lock_prompts(&self.asking.prompts);
+        let answer = prompts.user_verification("Unlock the vault", Some(site), None, limit);
+        drop(prompts);
+        self.asking.note(&answer);
+        if answer != Ok(NotificationResult::Accepted) {
+            return false;
+        }
+        // Now, so that the next question can already offer the passkeys.
+        let mut storage = lock_shared_storage(&self.storage);
+        let filter = CredentialFilter::ByRp(site.to_string());
+        storage.read_first(filter).is_ok() || storage.opens_unasked()
     }
 
     /// To set when the client cancels the request that is handled, and to clear before the next one.
@@ -4661,6 +4723,88 @@ mod pin_state_tests {
                 assert_eq!(response == DENIED, closed, "{response:02x?}");
             }
         }
+    }
+
+    fn silent(request: &[u8]) -> Vec<u8> {
+        let ciborium::Value::Map(mut params) = ciborium::from_reader(&request[1..]).unwrap() else {
+            panic!("not a map");
+        };
+        params.push((5.into(), cbor_map(vec![("up", false.into())])));
+        params.sort_by_key(|(key, _)| key.as_integer().map(i128::from));
+        let mut silent = vec![request[0]];
+        ciborium::into_writer(&ciborium::Value::Map(params), &mut silent).unwrap();
+        silent
+    }
+
+    #[test]
+    fn a_silent_sign_in_does_not_say_that_the_user_was_there() {
+        for permissions in [0x02, 0x03] {
+            let (mut service, prompts) = damaged(&[1, 2], &[], usize::MAX);
+            *prompts.choices.lock().unwrap() = Some(vec![Answer::Yes(0); 3]);
+            let way = platform::Way::BuiltInUv;
+            let token = platform::token(&mut service, 2, way, permissions, Some(RP_ID)).unwrap();
+            let request = sign_in(false, Some(token));
+            for request in [request.clone(), naming(&request, ALLOWED, &[2])] {
+                let response = answer(&mut service, &silent(&request));
+                assert_eq!(response[0], 0, "{response:02x?}");
+                let reply: std::collections::BTreeMap<i64, ciborium::Value> =
+                    ciborium::from_reader(&response[1..]).unwrap();
+                assert_eq!(
+                    reply[&2].as_bytes().unwrap()[32] & 0x05,
+                    0,
+                    "neither UP nor UV"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_token_for_registering_stays_one_after_a_no() {
+        for permissions in [0x03, 0x07] {
+            let (mut service, prompts) = damaged(&[1], &[], usize::MAX);
+            *prompts.choices.lock().unwrap() = Some(vec![Answer::No; 3]);
+            let way = platform::Way::BuiltInUv;
+            let token = platform::token(&mut service, 2, way, permissions, Some(RP_ID)).unwrap();
+            assert!(platform::token(&mut service, 2, way, 0x02, Some("other.example")).is_err());
+            let before = prompts.offered.lock().unwrap().len();
+            assert_eq!(answer(&mut service, &sign_in(false, Some(token))), DENIED);
+            assert_eq!(prompts.offered.lock().unwrap().len(), before + 1, "asked");
+        }
+    }
+
+    #[test]
+    fn a_locked_vault_is_opened_only_after_a_yes() {
+        let requests = [
+            silent(&naming(&sign_in(false, None), ALLOWED, &[1])),
+            silent(&sign_in(false, None)),
+            sign_in(false, None),
+            naming(&register(), EXCLUDED, &[1]),
+        ];
+        for request in requests {
+            for is_yes in [false, true] {
+                let (mut service, prompts) = damaged(&[1], &[], usize::MAX);
+                let reads = {
+                    let mut store = lock_shared_storage(&service.storage);
+                    store.is_locked_vault = true;
+                    Arc::clone(&store.reads)
+                };
+                if !is_yes {
+                    *prompts.meanwhile.lock().unwrap() = Some(Box::new(|| {}));
+                }
+                let response = answer(&mut service, &request);
+                assert_eq!(response == DENIED, !is_yes, "{response:02x?}");
+                assert_eq!(reads.load(Ordering::Relaxed) > 0, is_yes);
+                assert!(*prompts.asked.lock().unwrap() > 0);
+            }
+        }
+    }
+
+    #[test]
+    fn a_vault_is_not_reset() {
+        let (mut service, prompts) = damaged(&[1], &[], usize::MAX);
+        lock_shared_storage(&service.storage).is_locked_vault = true;
+        assert_eq!(answer(&mut service, &[CMD_RESET]), DENIED);
+        assert_eq!(*prompts.asked.lock().unwrap(), 0);
     }
 
     /// Firefox asks for each excluded passkey with a silent sign-in, and registers without a list.

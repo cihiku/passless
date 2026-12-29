@@ -187,7 +187,10 @@ It gets the question as JSON in `PASSLESS_PROMPT`:
 | `places` | Only to choose a place: the same. The first one is a new entry |
 
 Its exit code is the answer: 10 for no; 20 for yes, plus the index of the choice. After any other one, the
-notification asks. After two noes in a row, everything is refused for 10 seconds without a question.
+notification asks. After two noes in a row, everything is refused for 10 seconds without a question. A question that
+the client withdraws counts as a no.
+
+A request that needs a locked vault first asks to `Unlock the vault`, unless the user has already agreed to it.
 
 ## Supported notification servers
 

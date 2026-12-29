@@ -838,6 +838,7 @@ pub(crate) mod tests {
         /// Cannot be listed from the next read on, as after a refresh of the index.
         pub(crate) closing: Vec<String>,
         pub(crate) entries: Vec<Entry>,
+        pub(crate) is_locked_vault: bool,
         /// Where the new ones went.
         pub(crate) saved_in: Arc<std::sync::Mutex<Vec<Option<String>>>>,
         left: VecDeque<soft_fido2::Credential>,
@@ -853,6 +854,7 @@ pub(crate) mod tests {
                 unlisted: Vec::new(),
                 closing: Vec::new(),
                 entries: Vec::new(),
+                is_locked_vault: false,
                 saved_in: Arc::default(),
                 copies: OtherCopies::default(),
                 keep: None,
@@ -884,7 +886,11 @@ pub(crate) mod tests {
 
     impl CredentialStorage for Damaged {
         fn opens_unasked(&self) -> bool {
-            true
+            !self.is_locked_vault
+        }
+
+        fn synced_by_vault(&self) -> bool {
+            self.is_locked_vault
         }
 
         fn read_first(&mut self, filter: CredentialFilter) -> Result<soft_fido2::Credential> {
