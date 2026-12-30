@@ -190,10 +190,11 @@ impl RbwStorage {
             ));
         }
         self.rbw.unlock()?;
-        match entry {
+        let (sent, saved) = match entry {
             None => {
                 let item = self.rbw.new_item(new)?;
-                self.rbw.call("POST", "/ciphers", Some(&item))?;
+                let saved = self.rbw.call("POST", "/ciphers", Some(&item))?;
+                (item, saved)
             }
             Some(id) => {
                 if !id.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
@@ -201,9 +202,30 @@ impl RbwStorage {
                 }
                 let path = format!("/ciphers/{id}");
                 let item = self.rbw.call("GET", &path, None)?;
-                let changed = self.rbw.with_passkey(item, new)?;
-                self.rbw.call("PUT", &path, Some(&changed))?;
+                let item = self.rbw.with_passkey(item, new)?;
+                let saved = self.rbw.call("PUT", &path, Some(&item))?;
+                (item, saved)
             }
+        };
+        // The site waits, and the whole vault can take seconds: the answer says enough.
+        let id = &sent["login"]["fido2Credentials"][0]["credentialId"];
+        let mut kept = passkeys_of(&saved).into_iter();
+        let kept = kept.find(|passkey| passkey.fields["credentialId"] == *id);
+        if let (Some(_), Some(encrypted)) = (self.read, kept) {
+            self.passkeys.push(Passkey {
+                id: new.id.to_vec(),
+                rp_id: new.rp_id.to_string(),
+                encrypted,
+            });
+            self.logins.retain(|login| Some(&*login.id) != entry);
+            let all: Vec<_> = self
+                .passkeys
+                .iter()
+                .map(|it| it.encrypted.clone())
+                .collect();
+            self.save_cache(&all);
+            self.rbw.sync_later();
+            return Ok(());
         }
         self.refresh()?;
         if !self.passkeys.iter().any(|passkey| passkey.id == new.id) {
@@ -455,13 +477,28 @@ impl Rbw {
         self.run("unlock")
     }
 
-    fn run(&self, command: &str) -> Result<()> {
+    fn command(&self, command: &str) -> Command {
         let mut rbw = Command::new("rbw");
         match &self.profile {
             Some(profile) => rbw.env("RBW_PROFILE", profile),
             None => rbw.env_remove("RBW_PROFILE"),
         };
-        let output = rbw.arg(command).stdin(Stdio::null()).output();
+        rbw.arg(command).stdin(Stdio::null());
+        rbw
+    }
+
+    /// The agent decrypts only what it has seen in a sync, but nobody has to wait for that.
+    fn sync_later(&self) {
+        let mut rbw = self.command("sync");
+        std::thread::spawn(move || {
+            if let Err(e) = rbw.output() {
+                warn!("cannot run rbw: {e}");
+            }
+        });
+    }
+
+    fn run(&self, command: &str) -> Result<()> {
+        let output = self.command(command).output();
         let output = output.map_err(|e| format!("cannot run rbw: {e}"))?;
         if output.status.success() {
             return Ok(());
