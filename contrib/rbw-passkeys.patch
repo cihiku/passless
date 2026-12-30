@@ -148,10 +148,18 @@ index 86bc123..3e71b62 100644
      }
  
 diff --git a/src/bin/rbw/items.rs b/src/bin/rbw/items.rs
-index 8bc757a..f308b6b 100644
+index 8bc757a..95e7bc6 100644
 --- a/src/bin/rbw/items.rs
 +++ b/src/bin/rbw/items.rs
-@@ -1642,6 +1642,7 @@ mod test {
+@@ -100,6 +100,7 @@ fn item_json(
+                 "username": open(entry, username.as_deref()),
+                 "uris": uris,
+                 "hasTotp": entry.has_totp(),
++                "hasPasskeys": !entry.passkeys.is_empty(),
+             });
+             if secrets {
+                 login["password"] = json!(open(entry, password.as_deref()));
+@@ -1642,6 +1643,7 @@ mod test {
                  read_only: false,
                  blob: None,
                  attachments: None,
